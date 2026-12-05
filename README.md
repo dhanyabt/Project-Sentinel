@@ -1,69 +1,102 @@
 # Sentra AI — Adaptive Autonomous Operational Intelligence
 
-Sentra AI is a closed-loop AIOps platform combining open-source Grafana LGTM observability, streaming anomaly and concept-drift detection (`river`, `drain3`, `DBSCAN`), Adaptive RAG + pgvector memory, Jev Gatekeeper confidence scoring, a Contextual Thompson-Sampling Bandit, Gemini 2.5 Flash/Pro structured RCA, human-in-the-loop approvals, multi-target automation (Docker SDK, Ansible, Kubernetes), and closed-loop post-fix verification.
+Sentra AI is a closed-loop AIOps platform with **two switchable runtime modes** (`DATA_SOURCE=local` for native Windows/Python without Docker, and `DATA_SOURCE=lgtm` for containerized Grafana LGTM + Postgres/`pgvector`).
+
+It combines streaming anomaly and concept-drift detection (`river` HalfSpaceTrees + ADWIN, `drain3`, `DBSCAN`), linear-regression predictive early warnings, NetworkX span root-cause graphs, Adaptive RAG, Jev Gatekeeper confidence scoring, a Contextual Thompson-Sampling Bandit, pre-LLM log redaction, Gemini 2.5 Flash/Pro RCA (with deterministic fallback), risk-tiered approvals + undo + auto-rollback, cost rightsizing analysis, downloadable MD/PDF recovery reports, and an offline AI evaluation harness.
+
+---
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    App["demo-app (FastAPI + OTel)"] -->|OTLP| OTel["OTel Collector"]
-    OTel --> Prom["Prometheus"]
-    OTel --> Loki["Loki"]
-    OTel --> Tempo["Tempo"]
-    Prom & Loki -->|15s poll| ML["ml-worker (River HST + ADWIN + Drain3 + DBSCAN)"]
-    ML -->|POST /api/incidents & drift| BE["backend (FastAPI + pgvector)"]
-    BE --> RAG["Adaptive RAG + Jev Gatekeeper"]
-    BE --> Bandit["Contextual Thompson Bandit"]
-    BE --> GenAI["Gemini 2.5 Flash / Pro RCA"]
-    BE <-->|WebSocket + Approve/Reject| UI["dashboard (React + Tailwind)"]
-    BE -->|Whitelisted Actions| Runner["Runner (Docker / Ansible / K8s)"]
-    Runner --> App
-    BB["Blackbox Exporter"] --> Verifier["5m Closed-Loop Verifier"]
-    Prom --> Verifier
-    Verifier -->|Reward +1/-1, RAG Weight, Trust, Grafana Annotation| BE
+    App["demo-app (:8001)"] -->|"local: JSON /metrics + JSONL + SQLite spans | lgtm: OTLP"| DS["DataSource (LocalSource / LgtmSource)"]
+    DS -->|"15s poll"| ML["ml-worker (:8002): River HST + ADWIN + Drain3 + DBSCAN + Linear Trend"]
+    ML -->|"POST /api/incidents & /api/telemetry"| BE["backend (:8000)"]
+    BE -->|"Monitor -> Investigator -> Diagnoser"| Pipe["Prioritizer + NetworkX + Adaptive RAG + Gatekeeper + Bandit + Redacted GenAI"]
+    Pipe <-->|"WebSocket + Approve/Reject/Undo + Kill Switch"| UI["dashboard (:5173): Metrics, Logs, Agents, Cost, Evaluation"]
+    BE -->|"Remediator (Whitelisted Runner)"| App
+    BE -->|"Verifier (Post-Fix Health & Auto-Rollback)"| DS
+    BE -->|"Reward +1/-1, RAG Weight, Jev Trust"| BE
 ```
 
-## Monorepo Layout
+---
 
-- `infra/` — `docker-compose.yml`, OpenTelemetry Collector, Prometheus, Loki, Tempo, Grafana provisioning + dashboard, Blackbox Exporter, Ansible playbooks, Kubernetes manifests, and AWS/GCP Terraform templates.
-- `demo-app/` — Instrumented FastAPI shop service with fault-injection endpoints (`/fault/cpu`, `/fault/memory`, `/fault/slow-db`, `/fault/error-500`, `/fault/bad-deploy`, `/fault/reset`).
-- `ml-worker/` — 15s polling streaming ML anomaly & drift detector (`river`, `drain3`, `scikit-learn` DBSCAN) with persistent state.
-- `backend/` — FastAPI core engine (evidence gathering, NetworkX span dependency graph, pgvector Adaptive RAG, Jev Gatekeeper, Thompson-Sampling Bandit, Gemini 2.5 RCA, whitelisted Automation Runner with global kill switch, and closed-loop Verifier).
-- `dashboard/` — React + Tailwind + Vite HITL operations console.
-- `.github/workflows/ci-cd.yml` — Lint/test, GHCR image build/push, conditional EC2/GCP deploy, and `/api/deployments` metadata hook.
-- `scripts/` — `seed_data.py`, `fault_inject.py`, and `demo.py`.
+## Quick Start — Windows Local Mode (No Docker / No WSL / No Grafana)
 
-## Quick Start (Docker Compose)
-
-1. Copy environment template:
-   ```bash
-   cp .env.example .env
+1. **Start all 4 services in one command** (`demo-app`, `backend`, `ml-worker`, `dashboard`):
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts/run_local.ps1
    ```
-   Optionally set `GEMINI_API_KEY` in `.env`. Without a key, Sentra AI automatically falls back to local `sentence-transformers` (or deterministic projection) embeddings and structured fallback RCA.
-2. Start the entire stack:
-   ```bash
-   make up
-   ```
-3. Seed sample runbooks & deployment metadata, then run the closed-loop demo:
-   ```bash
-   make seed
-   make demo
-   ```
-4. Open UIs:
-   - **Sentra AI Dashboard:** http://localhost:5173
-   - **Grafana (LGTM):** http://localhost:3000 (anonymous Admin enabled; `admin`/`admin`)
-   - **Backend Swagger API:** http://localhost:8000/docs
-   - **Demo Shop App:** http://localhost:8001/docs
+   *(Automatically creates `.venv`, installs dependencies, copies `.env.example` → `.env` with `DATA_SOURCE=local`, writes logs under `logs/`, and checks health.)*
 
-## Running Tests
+2. **Verify health & run the closed-loop demo:**
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts/health_check.ps1
+   .\.venv\Scripts\python.exe scripts/seed_data.py
+   .\.venv\Scripts\python.exe scripts/demo.py
+   ```
+
+3. **Run the AI Evaluation Harness (15 scenarios):**
+   ```powershell
+   .\.venv\Scripts\python.exe scripts/evaluate.py
+   ```
+
+4. **Open UIs:**
+   - **Sentra AI Dashboard:** http://localhost:5173 *(includes Live Metrics & Markers, Searchable Log Viewer, Agent Activity, Cost & Rightsizing, Incident History, Learning & Trust, Evaluation, and Baseline & Deploys)*
+   - **Backend API (Swagger):** http://localhost:8000/docs
+   - **Demo Shop App (Swagger):** http://localhost:8001/docs
+   - **ML Worker Health:** http://localhost:8002/health
+
+5. **Stop local services:**
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts/stop_local.ps1
+   ```
+
+---
+
+## Quick Start — Docker / Grafana LGTM Mode (`DATA_SOURCE=lgtm`)
+
+Requires Docker Engine / Docker Desktop (on Windows, WSL 2 enabled via `wsl --install` as Administrator):
 
 ```bash
-make test
-make lint
+cp .env.example .env
+# Keep DATA_SOURCE=lgtm and DATABASE_URL=postgresql+psycopg://sentra:sentra_dev_password@postgres:5432/sentra
+docker compose -f infra/docker-compose.yml --env-file .env up -d --build
 ```
 
-## Cloud Deployment Notes (AWS / GCP)
+- **Sentra AI Dashboard:** http://localhost:5173
+- **Grafana (LGTM):** http://localhost:3000 (`admin` / `admin`, anonymous Admin enabled)
 
-- **AWS EC2 (Docker Compose):** Provision host with `infra/terraform/aws/main.tf`, configure GitHub repository secrets `EC2_HOST`, `EC2_USER`, `EC2_SSH_KEY`, and set workflow variable `DEPLOY_TARGET=ec2`.
-- **GCP GKE (Kubernetes):** Provision cluster with `infra/terraform/gcp/main.tf`, configure `GCP_SA_KEY`, `GCP_PROJECT_ID`, `GCP_REGION`, `GKE_CLUSTER_NAME`, and set `DEPLOY_TARGET=gcp` to apply `infra/k8s/*.yaml`.
-- **CI/CD Deployment Correlation:** Set `SENTRA_BACKEND_URL` in GitHub Actions variables so every push posts `{commit_sha, timestamp, service, author}` to `POST /api/deployments` for automated bad-deploy correlation in RCA.
+---
+
+## Key Capabilities
+
+- **Streaming ML + Predictive Early Warnings:** River `HalfSpaceTrees` + `MinMaxScaler`, `ADWIN` online baseline adaptation (zero offline retraining), `Drain3` log template mining, `DBSCAN` alert-storm clustering, and linear-regression breach forecasting (`memory`, `latency`, `error_rate`).
+- **Prioritized RCA & Adaptive Learning:** `0–100` (`P1`–`P4`) prioritization score, NetworkX trace dependency graph, Adaptive RAG (`pgvector` in LGTM mode; SQLite + NumPy cosine similarity in local mode), Jev Gatekeeper confidence routing, and Contextual Thompson-Sampling Bandit.
+- **Safety, Redaction, & Recovery:** Pre-LLM secret/PII redaction (`backend/app/redaction.py`), action whitelist, `low`/`medium`/`high` risk levels, typed confirmation for high-risk actions, optional low-risk tiered autonomy, global kill switch, manual **Undo**, **auto-rollback on failed verification**, and downloadable `.md` / `.pdf` recovery reports.
+- **Multi-Agent Observability & FinOps:** Tagged `Monitor`, `Investigator`, `Diagnoser`, `Remediator`, `Verifier` audit stream and service utilization/rightsizing cost analyzer.
+
+---
+
+## Testing & Linting
+
+```powershell
+.\.venv\Scripts\python.exe -m ruff check demo-app ml-worker backend scripts
+.\.venv\Scripts\python.exe -m pytest demo-app/tests -v
+.\.venv\Scripts\python.exe -m pytest ml-worker/tests -v
+.\.venv\Scripts\python.exe -m pytest backend/tests -v
+cd dashboard && npm run build
+```
+
+---
+
+## Documentation
+
+- [LOCAL_MODE.md](LOCAL_MODE.md) — Windows local-mode setup, architecture differences, and commands
+- [ARCHITECTURE.md](ARCHITECTURE.md) — System design, data flows, service ports, and known limitations
+- [AI_IMPLEMENTATION.md](AI_IMPLEMENTATION.md) — ML models, Bandit, RAG, Gatekeeper, Redaction, and Gemini/Fallback design
+- [EVALUATION.md](EVALUATION.md) — Latest 15-scenario evaluation metrics and ADWIN vs fixed-threshold results
+- [CLOUD_DEPLOYMENT.md](CLOUD_DEPLOYMENT.md) — AWS EC2, GCP GKE, and GitHub Actions CI/CD deployment notes
+- [THIRD_PARTY.md](THIRD_PARTY.md) — Libraries, APIs, observability stack, and tools used
+- [DEMO_SCRIPT.md](DEMO_SCRIPT.md) — 3-minute guided live walkthrough
