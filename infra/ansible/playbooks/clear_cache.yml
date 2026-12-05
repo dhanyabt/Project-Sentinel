@@ -1,0 +1,18 @@
+---
+- name: Clear application cache and reset transient fault flags
+  hosts: localhost
+  gather_facts: false
+  vars:
+    target_service: "{{ target_service | default('demo-app') }}"
+    demo_app_url: "{{ lookup('env', 'DEMO_APP_URL') | default('http://demo-app:8001', true) }}"
+  tasks:
+    - name: Log remediation action
+      ansible.builtin.debug:
+        msg: "Clearing cache on {{ target_service }} via {{ demo_app_url }}/fault/reset"
+
+    - name: Reset demo-app cache/fault state
+      ansible.builtin.uri:
+        url: "{{ demo_app_url }}/fault/reset"
+        method: POST
+        status_code: [200, 204]
+      ignore_errors: "{{ ansible_check_mode | default(false) }}"

@@ -1,0 +1,165 @@
+name: Sentra AI CI/CD
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      deploy_target:
+        description: "Optional deployment target (none, ec2, gcp)"
+        required: false
+        default: "none"
+        type: choice
+        options:
+          - none
+          - ec2
+          - gcp
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_PREFIX: ${{ github.repository_owner }}/sentra-ai
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Python test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install ruff pytest httpx
+          pip install -r demo-app/requirements.txt
+          pip install -r ml-worker/requirements.txt
+          pip install -r backend/requirements.txt
+
+      - name: Lint Python services
+        run: ruff check demo-app ml-worker backend scripts
+
+      - name: Run unit and integration tests
+        run: |
+          pytest demo-app/tests -v
+          pytest ml-worker/tests -v
+          pytest backend/tests -v
+
+      - name: Build and type-check dashboard
+        working-directory: dashboard
+        run: |
+          npm ci
+          npm run build
+
+  build-and-push:
+    needs: lint-and-test
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service: [demo-app, ml-worker, backend, dashboard]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-${{ matrix.service }}
+          tags: |
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push ${{ matrix.service }}
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.service == 'backend' && '.' || matrix.service }}
+          file: ${{ matrix.service }}/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy-ec2:
+    needs: build-and-push
+    if: >
+      (vars.DEPLOY_TARGET == 'ec2' || github.event.inputs.deploy_target == 'ec2') &&
+      github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy via SSH + Docker Compose on EC2
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            cd /opt/sentra-ai
+            git pull origin main
+            docker compose -f infra/docker-compose.yml pull
+            docker compose -f infra/docker-compose.yml up -d --remove-orphans
+
+  deploy-gcp:
+    needs: build-and-push
+    if: >
+      (vars.DEPLOY_TARGET == 'gcp' || github.event.inputs.deploy_target == 'gcp') &&
+      github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up gcloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Deploy manifests to GKE
+        run: |
+          gcloud container clusters get-credentials "${{ vars.GKE_CLUSTER_NAME }}" --region "${{ vars.GCP_REGION }}" --project "${{ vars.GCP_PROJECT_ID }}"
+          kubectl apply -f infra/k8s/
+
+  record-deployment:
+    needs: build-and-push
+    if: >
+      vars.SENTRA_BACKEND_URL != '' &&
+      github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Notify Sentra Backend of Deployment Metadata
+        run: |
+          TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          for SVC in demo-app ml-worker backend dashboard; do
+            curl -fsSL -X POST "${{ vars.SENTRA_BACKEND_URL }}/api/deployments" \
+              -H "Content-Type: application/json" \
+              -d "{\"commit_sha\":\"${{ github.sha }}\",\"timestamp\":\"${TIMESTAMP}\",\"service\":\"${SVC}\",\"author\":\"${{ github.actor }}\",\"version\":\"sha-${{ github.sha }}\"}"
+          done

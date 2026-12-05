@@ -1,0 +1,7 @@
+all:
+  hosts:
+    localhost:
+      ansible_connection: local
+  vars:
+    target_service: demo-app
+    demo_app_url: "{{ lookup('env', 'DEMO_APP_URL') | default('http://demo-app:8001', true) }}"

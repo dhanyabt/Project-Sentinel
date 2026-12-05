@@ -1,0 +1,214 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: sentra-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-sentra}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentra_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-sentra}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sentra} -d ${POSTGRES_DB:-sentra}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - sentra
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.114.0
+    container_name: sentra-otel-collector
+    command: ["--config=/etc/otel-collector-config.yaml"]
+    volumes:
+      - ./otel-collector/otel-collector-config.yaml:/etc/otel-collector-config.yaml:ro
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+      - "8889:8889"
+    depends_on:
+      - loki
+      - tempo
+    networks:
+      - sentra
+
+  loki:
+    image: grafana/loki:3.2.1
+    container_name: sentra-loki
+    command: ["-config.file=/etc/loki/local-config.yaml"]
+    volumes:
+      - ./loki/loki-config.yaml:/etc/loki/local-config.yaml:ro
+      - loki_data:/loki
+    ports:
+      - "3100:3100"
+    networks:
+      - sentra
+
+  tempo:
+    image: grafana/tempo:2.6.1
+    container_name: sentra-tempo
+    command: ["-config.file=/etc/tempo.yaml"]
+    volumes:
+      - ./tempo/tempo-config.yaml:/etc/tempo.yaml:ro
+      - tempo_data:/var/tempo
+    ports:
+      - "3200:3200"
+    networks:
+      - sentra
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: sentra-prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--web.enable-remote-write-receiver"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "9090:9090"
+    networks:
+      - sentra
+
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    container_name: sentra-node-exporter
+    ports:
+      - "9100:9100"
+    networks:
+      - sentra
+
+  blackbox-exporter:
+    image: prom/blackbox-exporter:v0.25.0
+    container_name: sentra-blackbox-exporter
+    command: ["--config.file=/etc/blackbox_exporter/config.yml"]
+    volumes:
+      - ./blackbox/blackbox.yml:/etc/blackbox_exporter/config.yml:ro
+    ports:
+      - "9115:9115"
+    networks:
+      - sentra
+
+  grafana:
+    image: grafana/grafana:11.3.1
+    container_name: sentra-grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_FEATURE_TOGGLES_ENABLE: traceToLogsV2
+    volumes:
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+      - loki
+      - tempo
+    networks:
+      - sentra
+
+  demo-app:
+    build:
+      context: ../demo-app
+    container_name: sentra-demo-app
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      OTEL_SERVICE_NAME: demo-app
+    ports:
+      - "8001:8001"
+    depends_on:
+      - otel-collector
+    networks:
+      - sentra
+
+  backend:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    container_name: sentra-backend
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://sentra:sentra_dev_password@postgres:5432/sentra}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_FLASH_MODEL: ${GEMINI_FLASH_MODEL:-gemini-2.5-flash}
+      GEMINI_PRO_MODEL: ${GEMINI_PRO_MODEL:-gemini-2.5-pro}
+      GEMINI_EMBED_MODEL: ${GEMINI_EMBED_MODEL:-gemini-embedding-001}
+      PROMETHEUS_URL: http://prometheus:9090
+      LOKI_URL: http://loki:3100
+      TEMPO_URL: http://tempo:3200
+      GRAFANA_URL: http://grafana:3000
+      GRAFANA_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GRAFANA_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      DEMO_APP_URL: http://demo-app:8001
+      RUNNER_DRY_RUN: ${RUNNER_DRY_RUN:-false}
+      VERIFICATION_WINDOW_SECONDS: ${VERIFICATION_WINDOW_SECONDS:-300}
+      VERIFICATION_POLL_SECONDS: ${VERIFICATION_POLL_SECONDS:-15}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      prometheus:
+        condition: service_started
+      loki:
+        condition: service_started
+      tempo:
+        condition: service_started
+    networks:
+      - sentra
+
+  ml-worker:
+    build:
+      context: ../ml-worker
+    container_name: sentra-ml-worker
+    environment:
+      PROMETHEUS_URL: http://prometheus:9090
+      LOKI_URL: http://loki:3100
+      BACKEND_URL: http://backend:8000
+      GRAFANA_URL: http://grafana:3000
+      GRAFANA_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GRAFANA_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://sentra:sentra_dev_password@postgres:5432/sentra}
+      ML_POLL_INTERVAL_SECONDS: ${ML_POLL_INTERVAL_SECONDS:-15}
+      ML_STATE_DIR: /var/lib/sentra-ml
+    volumes:
+      - ml_state:/var/lib/sentra-ml
+    ports:
+      - "8002:8002"
+    depends_on:
+      - backend
+      - prometheus
+      - loki
+    networks:
+      - sentra
+
+  dashboard:
+    build:
+      context: ../dashboard
+    container_name: sentra-dashboard
+    ports:
+      - "5173:80"
+    depends_on:
+      - backend
+    networks:
+      - sentra
+
+volumes:
+  postgres_data:
+  prometheus_data:
+  loki_data:
+  tempo_data:
+  grafana_data:
+  ml_state:
+
+networks:
+  sentra:
+    driver: bridge

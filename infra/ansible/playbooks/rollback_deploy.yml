@@ -1,0 +1,23 @@
+---
+- name: Rollback service deployment to previous healthy revision
+  hosts: localhost
+  gather_facts: false
+  vars:
+    target_service: "{{ target_service | default('demo-app') }}"
+    commit_sha: "{{ commit_sha | default('previous-stable') }}"
+    demo_app_url: "{{ lookup('env', 'DEMO_APP_URL') | default('http://demo-app:8001', true) }}"
+  tasks:
+    - name: Log rollback metadata
+      ansible.builtin.debug:
+        msg: "Rolling back {{ target_service }} to commit {{ commit_sha }}"
+
+    - name: Clear bad deploy state on demo-app
+      ansible.builtin.uri:
+        url: "{{ demo_app_url }}/fault/reset"
+        method: POST
+        body_format: json
+        body:
+          action: rollback_deploy
+          commit_sha: "{{ commit_sha }}"
+        status_code: [200, 204]
+      ignore_errors: "{{ ansible_check_mode | default(false) }}"

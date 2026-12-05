@@ -1,0 +1,23 @@
+---
+- name: Increase DB connection pool size on target service
+  hosts: localhost
+  gather_facts: false
+  vars:
+    target_service: "{{ target_service | default('demo-app') }}"
+    pool_size: "{{ pool_size | default(50) }}"
+    demo_app_url: "{{ lookup('env', 'DEMO_APP_URL') | default('http://demo-app:8001', true) }}"
+  tasks:
+    - name: Log DB pool adjustment
+      ansible.builtin.debug:
+        msg: "Updating DB pool size on {{ target_service }} to {{ pool_size }}"
+
+    - name: Apply DB pool tuning on demo-app
+      ansible.builtin.uri:
+        url: "{{ demo_app_url }}/fault/reset"
+        method: POST
+        body_format: json
+        body:
+          action: increase_db_pool
+          pool_size: "{{ pool_size | int }}"
+        status_code: [200, 204]
+      ignore_errors: "{{ ansible_check_mode | default(false) }}"
