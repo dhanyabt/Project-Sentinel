@@ -8,7 +8,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN apt-get update && apt-get install -y --no-install-recommends gcc curl openssh-client && rm -rf /var/lib/apt/lists/*
 
 COPY backend/requirements.txt ./requirements.txt
-RUN pip install --no-cache-dir -r requirements.txt
+COPY backend/requirements-lgtm.txt ./requirements-lgtm.txt
+RUN pip install --no-cache-dir -r requirements.txt -r requirements-lgtm.txt
 
 COPY backend/app ./app
 COPY infra/ansible ./infra/ansible

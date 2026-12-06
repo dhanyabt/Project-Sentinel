@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -152,6 +153,176 @@ def _seed_defaults_if_empty(db: Session) -> None:
         get_or_create_trust(db, act)
     db.commit()
 
+    # Auto-seed demo incidents & learning data when starting on an empty DB (e.g. fresh Render deploy)
+    if settings.auto_seed_demo and not os.getenv("PYTEST_CURRENT_TEST") and db.query(Incident).count() == 0:
+        _seed_demo_incidents_and_learning(db)
+
+
+def _seed_demo_incidents_and_learning(db: Session) -> None:
+    import time
+
+    dep = Deployment(
+        commit_sha="sha-prod-v1.4.2",
+        service="demo-app",
+        author="ci-bot",
+        version="v1.4.2",
+    )
+    db.add(dep)
+
+    now_ts = time.time()
+    for i in range(12):
+        db.add(
+            TelemetryPoint(
+                timestamp=now_ts - (12 - i) * 15,
+                anomaly_score=0.18 if i < 9 else 0.86,
+                drift_detected=(i == 4),
+                is_anomaly=(i >= 9),
+                features_json={
+                    "request_rate": 18.0 if i < 4 else 65.0,
+                    "latency": 0.045 if i < 9 else 1.25,
+                    "error_rate": 0.0 if i < 9 else 0.35,
+                    "cpu": 16.0 if i < 9 else 42.0,
+                    "memory": 95.0,
+                },
+            )
+        )
+
+    db.add(
+        BaselineEvent(
+            signals_json=["request_rate"],
+            features_json={"request_rate": 65.0, "latency": 0.05, "error_rate": 0.0},
+            message="ADWIN concept drift detected on request_rate; baseline adapted online.",
+        )
+    )
+
+    sample_graph = {
+        "nodes": [
+            {"id": "demo-app", "errors": 1, "total_latency_ms": 420.0, "is_root_cause": False},
+            {"id": "shop-api", "errors": 2, "total_latency_ms": 380.0, "is_root_cause": False},
+            {"id": "postgres-db", "errors": 4, "total_latency_ms": 1320.0, "is_root_cause": True},
+        ],
+        "edges": [
+            {"source": "demo-app", "target": "shop-api", "calls": 15, "errors": 1},
+            {"source": "shop-api", "target": "postgres-db", "calls": 12, "errors": 4},
+        ],
+    }
+    prio1 = compute_priority_score(
+        "critical", 0.91, sample_graph, "postgres-db", {"error_rate": 0.35, "request_rate": 65.0, "latency": 1.25}, True
+    )
+    inc1 = Incident(
+        service="demo-app",
+        incident_type="slow_db_latency",
+        severity="critical",
+        status="recovered",
+        anomaly_score=0.91,
+        cluster_id=0,
+        summary="DB connection pool exhaustion on postgres-db (latency=1.25s)",
+        root_cause_service="postgres-db",
+        recent_deploy_sha="sha-prod-v1.4.2",
+        priority_score=prio1["priority_score"],
+        priority_breakdown_json=prio1,
+        features_json={"latency": 1.25, "error_rate": 0.35, "cpu": 42.0, "memory": 115.0, "request_rate": 65.0},
+        evidence_json={"error_logs": ["ERROR DB connection pool timeout waiting for postgres-db"], "completeness": 1.0},
+        dependency_graph_json=sample_graph,
+        rca_json={
+            "what_happened": "Service 'demo-app' experienced 'slow_db_latency' (anomaly score 0.91).",
+            "why_it_happened": "Dependency graph points to 'postgres-db' connection pool saturation.",
+            "evidence_cited": ["p95 latency=1.250s, error_rate=35.0%", "Recent deploy sha-prod-v1.4.2"],
+            "recommended_actions": [],
+            "model_used": "deterministic-fallback",
+            "rca_source": "Fallback",
+            "redaction_counts": {},
+        },
+        ranked_fixes_json=[
+            {"action": "increase_db_pool", "sampled_score": 0.92, "mean_reward": 0.85, "confidence": 0.84, "alpha": 5.5, "beta": 1.0, "pulls": 1, "context_bucket": "slow_db_latency|postgres-db|high_lat|deploy_yes", "gatekeeper_trust": 0.73, "risk_level": "low"},
+            {"action": "clear_cache", "sampled_score": 0.64, "mean_reward": 0.50, "confidence": 0.60, "alpha": 1.0, "beta": 1.5, "pulls": 0, "context_bucket": "slow_db_latency|postgres-db|high_lat|deploy_yes", "gatekeeper_trust": 0.65, "risk_level": "low"},
+        ],
+        gatekeeper_json={"confidence": 0.82, "route": "auto_suggest", "auto_trust": 0.73, "similarity_score": 0.88, "historical_success_score": 0.85, "evidence_completeness": 1.0, "rationale": "Matched Slow DB Pool Saturation runbook."},
+    )
+    db.add(inc1)
+    db.commit()
+    db.refresh(inc1)
+
+    fix1 = FixExecution(
+        incident_id=inc1.id,
+        action="increase_db_pool",
+        parameters_json={"service": "demo-app", "pool_size": 50},
+        context_bucket="slow_db_latency|postgres-db|high_lat|deploy_yes",
+        status="verified",
+        dry_run=False,
+        executor="local-simulation",
+        output="Simulated increase_db_pool (pool_size=50)",
+        approved_by="sre-operator",
+        executed_at=datetime.now(UTC),
+    )
+    db.add(fix1)
+    db.add(
+        BanditArm(
+            context_bucket="slow_db_latency|postgres-db|high_lat|deploy_yes",
+            action="increase_db_pool",
+            alpha=5.5,
+            beta=1.0,
+            pulls=1,
+            total_reward=1.0,
+        )
+    )
+    db.add(
+        RewardEvent(
+            incident_id=inc1.id,
+            context_bucket="slow_db_latency|postgres-db|high_lat|deploy_yes",
+            action="increase_db_pool",
+            reward=1.0,
+            alpha_after=5.5,
+            beta_after=1.0,
+        )
+    )
+    db.add_all(
+        [
+            AuditLog(incident_id=inc1.id, action="detect_anomaly", agent_role="Monitor", actor="ml-worker", status="detected", details_json={"anomaly_score": 0.91}),
+            AuditLog(incident_id=inc1.id, action="gather_evidence_and_correlate", agent_role="Investigator", actor="evidence-gatherer", status="correlated", details_json={"root_cause_service": "postgres-db"}),
+            AuditLog(incident_id=inc1.id, action="diagnose_and_rank", agent_role="Diagnoser", actor="deterministic-fallback", status="auto_suggest", details_json={"top_action": "increase_db_pool"}),
+            AuditLog(incident_id=inc1.id, action="increase_db_pool", agent_role="Remediator", actor="sre-operator", status="executed", details_json={"executor": "local-simulation"}),
+            AuditLog(incident_id=inc1.id, action="verify_increase_db_pool", agent_role="Verifier", actor="verifier", status="recovered", details_json={"latency_s": 0.03}),
+        ]
+    )
+
+    prio2 = compute_priority_score(
+        "high", 0.87, sample_graph, "demo-app", {"error_rate": 0.45, "request_rate": 40.0, "latency": 0.42}, True
+    )
+    inc2 = Incident(
+        service="demo-app",
+        incident_type="bad_deploy_or_500_storm",
+        severity="high",
+        status="open",
+        anomaly_score=0.87,
+        cluster_id=1,
+        summary="HTTP 500 regression observed on /products after sha-prod-v1.4.2",
+        root_cause_service="demo-app",
+        recent_deploy_sha="sha-prod-v1.4.2",
+        priority_score=prio2["priority_score"],
+        priority_breakdown_json=prio2,
+        features_json={"latency": 0.42, "error_rate": 0.45, "cpu": 34.0, "memory": 128.0, "request_rate": 40.0},
+        evidence_json={"error_logs": ["CRITICAL: SchemaMismatch on /products commit=sha-prod-v1.4.2"], "completeness": 0.75},
+        dependency_graph_json=sample_graph,
+        rca_json={
+            "what_happened": "Service 'demo-app' experienced 'bad_deploy_or_500_storm' (anomaly score 0.87).",
+            "why_it_happened": "Errors started immediately following deployment sha-prod-v1.4.2.",
+            "evidence_cited": ["error_rate=45.0%, latency=0.420s", "Recent deploy sha-prod-v1.4.2"],
+            "recommended_actions": [],
+            "model_used": "deterministic-fallback",
+            "rca_source": "Fallback",
+            "redaction_counts": {},
+        },
+        ranked_fixes_json=[
+            {"action": "rollback_deploy", "sampled_score": 0.88, "mean_reward": 0.83, "confidence": 0.79, "alpha": 5.0, "beta": 1.0, "pulls": 0, "context_bucket": "bad_deploy_or_500_storm|demo-app|high_err|deploy_yes", "gatekeeper_trust": 0.65, "risk_level": "high"},
+            {"action": "restart_container", "sampled_score": 0.69, "mean_reward": 0.55, "confidence": 0.65, "alpha": 2.0, "beta": 1.5, "pulls": 0, "context_bucket": "bad_deploy_or_500_storm|demo-app|high_err|deploy_yes", "gatekeeper_trust": 0.65, "risk_level": "medium"},
+            {"action": "clear_cache", "sampled_score": 0.41, "mean_reward": 0.40, "confidence": 0.55, "alpha": 1.0, "beta": 1.5, "pulls": 0, "context_bucket": "bad_deploy_or_500_storm|demo-app|high_err|deploy_yes", "gatekeeper_trust": 0.65, "risk_level": "low"},
+        ],
+        gatekeeper_json={"confidence": 0.74, "route": "auto_suggest", "auto_trust": 0.65, "similarity_score": 0.82, "historical_success_score": 0.50, "evidence_completeness": 0.75, "rationale": "Matched Bad Deployment Rollback runbook."},
+    )
+    db.add(inc2)
+    db.commit()
+
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
@@ -164,10 +335,13 @@ async def lifespan(_app: FastAPI):
         t.cancel()
 
 
+_raw_origins = settings.allowed_origins.strip()
+_cors_origins = ["*"] if _raw_origins == "*" else [o.strip() for o in _raw_origins.split(",") if o.strip()]
+
 app = FastAPI(title="Sentra AI Operations Backend", version="1.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

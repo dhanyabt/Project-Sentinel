@@ -11,20 +11,18 @@ load_dotenv()
 
 
 def _default_database_url() -> str:
-    data_source = os.getenv("DATA_SOURCE", "lgtm").lower()
     explicit = os.getenv("DATABASE_URL", "").strip()
-    if data_source == "local":
-        # In local mode, force SQLite unless caller explicitly passed a sqlite URL
-        if explicit.startswith("sqlite"):
-            return explicit
-        return "sqlite:///./sentra_local.db"
-    return explicit or "sqlite:///./sentra_local.db"
+    if explicit:
+        return explicit
+    return "sqlite:///./sentra_local.db"
 
 
 @dataclass
 class BackendSettings:
     data_source: str = os.getenv("DATA_SOURCE", "lgtm").lower()
     database_url: str = _default_database_url()
+    allowed_origins: str = os.getenv("ALLOWED_ORIGINS", "*")
+    auto_seed_demo: bool = os.getenv("AUTO_SEED_DEMO", "true").lower() == "true"
     local_log_file: str = os.getenv("LOCAL_LOG_FILE", "./logs/demo-app.jsonl")
     local_traces_db: str = os.getenv("LOCAL_TRACES_DB", "./sentra_local.db")
 

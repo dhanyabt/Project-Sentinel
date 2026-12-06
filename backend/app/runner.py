@@ -211,8 +211,11 @@ class AutomationRunner:
                     data.get("previous_state"),
                 )
         except httpx.HTTPError as exc:
-            logger.debug("demo-app control endpoint %s skipped: %s", path, exc)
-            return "", None
+            logger.debug("demo-app unreachable (%s); running in simulation mode", exc)
+            return (
+                f"[SIMULATION] demo-app unreachable at {base}; simulated '{action}' with params={params}",
+                {"simulated": True, "action": action, "params": params},
+            )
 
     async def execute(
         self,
